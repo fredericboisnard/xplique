@@ -125,6 +125,15 @@ class ConceptFactorizer(ABC):
         """
         ...
 
+    def get_state(self):
+        """Return a picklable state, used by HolisticCraft.save()."""
+        return self
+
+    @classmethod
+    def from_state(cls, state):
+        """Rebuild the factorizer from get_state(), used by HolisticCraft.load()."""
+        return state
+
 
 class SklearnNMFFactorizer(ConceptFactorizer):
     """

@@ -2,6 +2,8 @@
 PyTorch-specific factorizer implementations
 """
 
+from io import BytesIO
+
 import numpy as np
 import torch
 
@@ -151,6 +153,22 @@ class OvercompleteFactorizer(ConceptFactorizer):
         """
         self.concept_model = optimizer_class(nb_concepts=nb_concepts, device=device, **kwargs)
         self.device = device
+
+    def get_state(self):
+        # Torch serialization allows GPU tensors to be remapped on CPU-only hosts.
+        state = self.__dict__.copy()
+        stream = BytesIO()
+        torch.save(self.concept_model, stream)
+        state["concept_model"] = stream.getvalue()
+        return state
+
+    @classmethod
+    def from_state(cls, state):
+        model = torch.load(BytesIO(state["concept_model"]), map_location="cpu", weights_only=False)
+        model.device = "cpu"
+        factorizer = cls.__new__(cls)
+        factorizer.__dict__.update(state, concept_model=model, device="cpu")
+        return factorizer
 
     def fit(self, activations: np.ndarray):
         """

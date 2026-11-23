@@ -14,7 +14,7 @@ from xplique.wrappers import TorchWrapper
 
 from ..holistic_craft import ConceptDecoder, HolisticCraft
 from ..latent_extractor import LatentData
-from .factorizer import TorchSklearnNMFFactorizer
+from .factorizer import OvercompleteFactorizer, TorchSklearnNMFFactorizer
 from .latent_extractor import TorchLatentExtractor as LatentExtractor
 
 
@@ -71,6 +71,23 @@ class HolisticCraftTorch(HolisticCraft):
         super().__init__(latent_extractor, number_of_concepts, device, factorizer)
         self.framework = "torch"
         self._framework_module = torch
+
+    @classmethod
+    def load(cls, path, latent_extractor: LatentExtractor, device=None):
+        """
+        Restore fitted concepts on the requested device.
+
+        Only load trusted files created by save(): pickle can execute arbitrary
+        code. The latent extractor must use the original model weights,
+        extraction layer and preprocessing. If device is None, its device is used.
+        Overcomplete tensors are first loaded on CPU, then moved to this device.
+        """
+        craft = super().load(path, latent_extractor=latent_extractor, device=device)
+        if isinstance(craft.factorizer, OvercompleteFactorizer):
+            craft.factorizer.concept_model.to(craft.device)
+            craft.factorizer.concept_model.device = craft.device
+            craft.factorizer.device = craft.device
+        return craft
 
     def latent_to_concept_differentiable(self, latent_data: LatentData) -> torch.Tensor:
         """

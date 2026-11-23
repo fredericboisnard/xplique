@@ -199,6 +199,37 @@ craft = Craft(
 craft.fit(input_images)
 ```
 
+### Saving and Loading Fitted Concepts
+
+Both `HolisticCraftTorch` and `HolisticCraftTf` can save fitted concepts without
+saving the model or latent extractor:
+
+```python
+craft.save("concepts.pkl")
+
+# Rebuild the extractor using the same model weights, extraction layer and preprocessing.
+restored = Craft.load("concepts.pkl", latent_extractor=latent_extractor)
+```
+
+The checkpoint includes the fitted factorizer, concept dictionary, training
+coefficients, `class_id` and visualization colormaps. Transformations,
+visualizations and importance estimation can resume without another `fit()`.
+The batch size comes from the supplied extractor.
+
+Sklearn NMF is supported for both frameworks. PyTorch also supports
+`OvercompleteFactorizer`, including its optimizer configuration and fitted state.
+Overcomplete tensors are deserialized on CPU before being moved to the extractor's
+device. To override that device, use
+`HolisticCraftTorch.load("concepts.pkl", latent_extractor=latent_extractor, device="cpu")`
+with an extractor configured for CPU. Saving does not move or modify the original
+factorizer.
+
+!!! warning
+    Checkpoints use pickle and can execute arbitrary code when loaded. Only load
+    files you created or obtained from a trusted source. Use the same Python,
+    Xplique, sklearn and, when applicable, PyTorch/Overcomplete versions.
+    Load with the same framework class used when saving.
+
 ## Implementing Your Own Latent Extractor
 
 If you're working with a model architecture that isn't supported out-of-the-box, you can implement your own latent extractor by following these steps:

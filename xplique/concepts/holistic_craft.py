@@ -2,8 +2,11 @@
 Framework-agnostic CRAFT implementation for holistic model explanations.
 """
 
+import dataclasses
+import pickle
 import warnings
 from abc import ABC, abstractmethod
+from os import PathLike
 from typing import Any, Callable, List, Optional, Tuple, Union
 
 import cv2
@@ -194,6 +197,97 @@ class HolisticCraft(ABC):
         """
         if not self.factorizer.is_fitted or self.factorization is None:
             raise NotFittedError("The factorization model has not been fitted to input data yet.")
+
+    def save(self, path: Union[str, PathLike]) -> None:
+        """
+        Save fitted concepts without the model or latent extractor.
+
+        Parameters
+        ----------
+        path
+            Destination pickle file. Its parent directory must already exist.
+
+        Notes
+        -----
+        Includes the fitted factorizer, factorization results and colormaps.
+        Only load files from trusted sources: pickle can execute arbitrary code.
+        Use the same library versions when saving and loading.
+
+        Raises
+        ------
+        NotFittedError
+            If fit() has not been called yet.
+        """
+        self.check_if_fitted()
+        state = {
+            "format": "xplique.holistic_craft",
+            "version": 1,
+            "framework": self.framework,
+            "number_of_concepts": self.number_of_concepts,
+            "factorization": dataclasses.replace(self.factorization, reducer=None),
+            "factorizer_class": type(self.factorizer),
+            "factorizer": self.factorizer.get_state(),
+            "cmaps": self.cmaps,
+        }
+        payload = pickle.dumps(state, protocol=pickle.HIGHEST_PROTOCOL)
+        with open(path, "wb") as stream:
+            stream.write(payload)
+
+    @classmethod
+    def load(cls, path: Union[str, PathLike], latent_extractor: LatentExtractor, **kwargs):
+        """
+        Restore fitted concepts using a supplied latent extractor.
+
+        Parameters
+        ----------
+        path
+            Pickle file created by save(). Only load trusted files.
+        latent_extractor
+            Extractor using the same model weights, extraction layer and
+            preprocessing as during fit(). Its batch size is used on reload.
+        **kwargs
+            Framework-specific constructor options, such as device for PyTorch.
+
+        Returns
+        -------
+        craft
+            Fitted instance of the class used to call load().
+
+        Raises
+        ------
+        ValueError
+            If the checkpoint format, version or framework is incompatible.
+
+        Warnings
+        --------
+        Loading a pickle file can execute arbitrary code. Never load an
+        untrusted file. Matching library versions are required.
+        """
+        with open(path, "rb") as stream:
+            state = pickle.load(stream)
+        if (
+            not isinstance(state, dict)
+            or state.get("format") != "xplique.holistic_craft"
+            or state.get("version") != 1
+        ):
+            raise ValueError("Unsupported HolisticCraft checkpoint format or version.")
+
+        factorizer = state["factorizer_class"].from_state(state["factorizer"])
+        factorization = dataclasses.replace(state["factorization"], reducer=factorizer)
+        craft = cls(
+            latent_extractor=latent_extractor,
+            number_of_concepts=state["number_of_concepts"],
+            factorizer=factorizer,
+            **kwargs,
+        )
+        if craft.framework != state["framework"]:
+            raise ValueError(
+                "Checkpoint framework does not match the requested HolisticCraft class."
+            )
+        craft.factorization = factorization
+        craft.cmaps = state["cmaps"]
+        craft.check_if_fitted()
+        return craft
 
     def fit(self, inputs, class_id: int = 0):
         """
