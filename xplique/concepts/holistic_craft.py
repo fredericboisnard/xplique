@@ -6,13 +6,19 @@ import dataclasses
 import pickle
 import warnings
 from abc import ABC, abstractmethod
+from inspect import signature
 from os import PathLike
 from typing import Any, Callable, List, Optional, Tuple, Union
 
 import cv2
 import numpy as np
 from matplotlib import pyplot as plt
+from matplotlib.axes import Axes
+from matplotlib.backend_bases import MouseButton, PickEvent
+from matplotlib.collections import PathCollection
+from matplotlib.colors import Colormap
 from matplotlib.figure import Figure
+from scipy.ndimage import gaussian_filter
 from sklearn.exceptions import NotFittedError
 
 from xplique.attributions.global_sensitivity_analysis.sobol_attribution_method import (
@@ -806,31 +812,404 @@ class HolisticCraft(ABC):
         else:
             images_np = np.stack([self._to_numpy(img) for img in images])
 
-        if order is None:
-            concepts_id = list(range(self.number_of_concepts))
-        else:
-            try:
-                concepts_id = list(order)
-            except TypeError as error:
-                raise ValueError("order must be an iterable of concept IDs") from error
-            if not concepts_id:
-                raise ValueError("order must contain at least one concept ID")
-            if len(concepts_id) > self.number_of_concepts:
-                raise ValueError("order cannot contain more IDs than number_of_concepts")
-            if any(
-                not isinstance(concept_id, (int, np.integer))
-                or isinstance(concept_id, bool)
-                or not 0 <= concept_id < self.number_of_concepts
-                for concept_id in concepts_id
-            ):
-                raise ValueError(
-                    f"order concept IDs must be integers between 0 and "
-                    f"{self.number_of_concepts - 1}"
-                )
-            if len(set(concepts_id)) != len(concepts_id):
-                raise ValueError("order cannot contain duplicate concept IDs")
-
+        concepts_id = self._resolve_concept_ids(order, "order")
         return images_np, coeffs_u, concepts_id
+
+    def _resolve_concept_ids(
+        self, concept_ids: Optional[List[int]], parameter_name: str = "concept_ids"
+    ) -> List[int]:
+        if concept_ids is None:
+            return list(range(self.number_of_concepts))
+        try:
+            ids = list(concept_ids)
+        except TypeError as error:
+            raise ValueError(f"{parameter_name} must be an iterable of concept IDs") from error
+        if not ids:
+            raise ValueError(f"{parameter_name} must contain at least one concept ID")
+        if len(ids) > self.number_of_concepts:
+            raise ValueError(f"{parameter_name} cannot contain more IDs than number_of_concepts")
+        if any(
+            not isinstance(concept_id, (int, np.integer))
+            or isinstance(concept_id, bool)
+            or not 0 <= concept_id < self.number_of_concepts
+            for concept_id in ids
+        ):
+            raise ValueError(
+                f"{parameter_name} concept IDs must be integers between 0 and "
+                f"{self.number_of_concepts - 1}"
+            )
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"{parameter_name} cannot contain duplicate concept IDs")
+        return ids
+
+    def _get_concept_cmap(self, concept_idx: int) -> Colormap:
+        """Return the colormap associated with a concept in all visualizations."""
+        return self.cmaps[::-1][concept_idx % len(self.cmaps)]
+
+    def _prepare_cluster_graph_importances(
+        self,
+        importance: np.ndarray,
+        concept_ids: Optional[List[int]],
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        importance = np.asarray(importance)
+        if (
+            importance.ndim != 2
+            or importance.shape[1] != self.number_of_concepts
+            or importance.shape[0] < 3
+            or importance.size == 0
+        ):
+            raise ValueError(
+                "importance must have shape (N, number_of_concepts) "
+                "with at least three samples and non-empty dimensions."
+            )
+        if not np.isfinite(importance).all():
+            raise ValueError("importance must contain only finite values.")
+        selected_ids = np.asarray(self._resolve_concept_ids(concept_ids))
+        return importance, selected_ids
+
+    def display_strategic_cluster_graph(
+        self,
+        importance: np.ndarray,
+        concept_ids: Optional[List[int]] = None,
+        n_neighbors: int = 15,
+        min_dist: float = 0.1,
+        random_state: Optional[int] = 0,
+        show_density: bool = True,
+        ax: Optional[Axes] = None,
+    ) -> Figure:
+        """
+        Project local concept importances with UMAP, colored by dominant concept.
+
+        Parameters
+        ----------
+        importance
+            Per-image concept importance matrix, shape (N, n_concepts).
+            At least three samples are required. Values are used as supplied,
+            without spatial reduction, absolute values or normalization.
+        concept_ids
+            Explicit concept IDs to use before UMAP and dominant-concept
+            assignment, in the supplied order. IDs and colors are preserved.
+            Must be non-empty, unique and in range. None keeps all concepts.
+        n_neighbors
+            UMAP neighborhood size, at least 2. Capped at N - 1.
+        min_dist
+            UMAP minimum distance between embedded points. Default is 0.1.
+        random_state
+            UMAP random seed. Default is 0 for reproducibility.
+        show_density
+            Add separate density contours for each dominant concept, using
+            translucent concept colors beneath the points. Default is True.
+            Density is computed in the projected UMAP space, not the original
+            importance space, and does not define clusters.
+        ax
+            Optional axis on which to draw.
+
+        Returns
+        -------
+        fig
+            Matplotlib figure containing the scatter plot and concept legend.
+            Colors follow the same concept IDs and colormaps as the heatmaps.
+
+        Notes
+        -----
+        Requires the optional dependency installed with ``pip install xplique[umap]``.
+        Each point is colored by argmax of its local importance vector; ties,
+        including all-zero vectors, select the first concept. Filter samples with
+        no importance before plotting if they should not be assigned a strategy.
+        As in the heatmaps, colors repeat when concepts outnumber the colormaps.
+        Uses the modern layout pipeline with Adam when supported by UMAP;
+        older versions retain their legacy pipeline.
+        All images are retained, even if their selected importances are zero;
+        ties select the first selected concept. Reduce spatial explanations with
+        reduce_to_importance(aggregation_reducer=None) before calling.
+        """
+        importances, selected_ids = self._prepare_cluster_graph_importances(importance, concept_ids)
+        return self._plot_strategic_cluster_graph(
+            importances, selected_ids, n_neighbors, min_dist, random_state, show_density, ax
+        )
+
+    def _plot_strategic_cluster_graph(
+        self,
+        importance: np.ndarray,
+        selected_ids: np.ndarray,
+        n_neighbors: int,
+        min_dist: float,
+        random_state: Optional[int],
+        show_density: bool,
+        ax: Optional[Axes],
+    ) -> Figure:
+        """Draw the strategic cluster graph from prepared importances and concept IDs."""
+        if (
+            isinstance(n_neighbors, bool)
+            or not isinstance(n_neighbors, (int, np.integer))
+            or n_neighbors < 2
+        ):
+            raise ValueError("n_neighbors must be an integer greater than or equal to 2.")
+        try:
+            from umap import UMAP
+        except ModuleNotFoundError as error:
+            if error.name != "umap":
+                raise
+            raise ModuleNotFoundError(
+                "Strategic cluster graphs require umap-learn. "
+                "Install it with: pip install 'xplique[umap]'"
+            ) from error
+
+        importances = importance[:, selected_ids]
+        layout_options = {}
+        if "compatibility_layout" in signature(UMAP).parameters:
+            layout_options["compatibility_layout"] = False
+        coordinates = UMAP(
+            n_components=2,
+            n_neighbors=min(n_neighbors, len(importances) - 1),
+            min_dist=min_dist,
+            random_state=random_state,
+            init="random",  # Spectral initialization requires more than three samples.
+            n_jobs=1,
+            **layout_options,
+        ).fit_transform(importances)
+        dominant = selected_ids[np.argmax(importances, axis=-1)]
+        if ax is None:
+            _, ax = plt.subplots(figsize=(8, 6))
+        if show_density:
+            # A smoothed histogram also handles coincident or collinear points.
+            span = np.ptp(coordinates, axis=0)
+            padding = 0.15 * np.where(span > 0, span, 1.0)
+            bounds = np.column_stack(
+                (coordinates.min(axis=0) - padding, coordinates.max(axis=0) + padding)
+            )
+        for concept_idx in np.unique(dominant):
+            mask = dominant == concept_idx
+            color = self._get_concept_cmap(concept_idx)(1.0)[:3]
+            if show_density:
+                counts, x_edges, y_edges = np.histogram2d(
+                    coordinates[mask, 0], coordinates[mask, 1], bins=100, range=bounds
+                )
+                density = gaussian_filter(counts.T, sigma=5, mode="constant")
+                x_centers = (x_edges[:-1] + x_edges[1:]) / 2
+                y_centers = (y_edges[:-1] + y_edges[1:]) / 2
+                levels = np.linspace(density.max() * 0.05, density.max(), 7)
+                ax.contourf(
+                    x_centers,
+                    y_centers,
+                    density,
+                    levels=levels,
+                    colors=[(*color, alpha) for alpha in np.linspace(0.05, 0.25, 6)],
+                    zorder=0,
+                )
+                ax.contour(
+                    x_centers,
+                    y_centers,
+                    density,
+                    levels=levels,
+                    colors=[color],
+                    linewidths=0.6,
+                    alpha=0.4,
+                    zorder=1,
+                )
+            ax.scatter(
+                coordinates[mask, 0],
+                coordinates[mask, 1],
+                color=color,
+                label=f"concept #{concept_idx}",
+                zorder=2,
+            )
+        ax.set_title("Strategic cluster graph")
+        ax.set_xlabel("UMAP 1")
+        ax.set_ylabel("UMAP 2")
+        ax.legend()
+        return ax.get_figure()
+
+    def display_interactive_cluster_graph(
+        self,
+        importance: np.ndarray,
+        images: np.ndarray,
+        coeffs_u: Optional[np.ndarray] = None,
+        image_indices: Optional[Union[List[int], np.ndarray]] = None,
+        concept_ids: Optional[List[int]] = None,
+        n_neighbors: int = 15,
+        min_dist: float = 0.1,
+        random_state: Optional[int] = 0,
+        show_density: bool = True,
+        filter_percentile: int = 80,
+        clip_percentile: int = 5,
+    ) -> Figure:
+        """
+        Explore a strategic cluster graph by clicking images and concept heatmaps.
+
+        Parameters
+        ----------
+        importance
+            Per-image concept importance matrix, shape (N, n_concepts).
+            At least three samples are required. Values are used as supplied,
+            without spatial reduction, absolute values or normalization.
+        images
+            Original display images as a NumPy batch (M, H, W, C), with 1, 3 or
+            4 channels. Use unnormalized images, not model input tensors.
+        coeffs_u
+            Pre-computed coefficients of shape (M, H', W', n_concepts), aligned
+            with images. None reuses the coefficients stored during fit(), so
+            images must be the training images in their original order.
+            For another dataset, supply its coefficients explicitly.
+            No fit, model inference or attribution is performed by this method.
+        image_indices
+            Original image index for each importance row, shape (N,). Use this
+            when importances are filtered or reordered. None requires N == M
+            and uses the image order. Panel titles use these zero-based indices.
+        concept_ids
+            Concept IDs to project and display, preserving their order and
+            colors. None keeps all concepts.
+        n_neighbors, min_dist, random_state
+            UMAP options shared with display_strategic_cluster_graph.
+        show_density
+            Show translucent density contours per dominant concept. Default True.
+        filter_percentile, clip_percentile
+            Heatmap display options shared with display_concept_heatmap.
+
+        Returns
+        -------
+        fig
+            Figure with the UMAP on the left and image, local importances and
+            selected concept activation heatmaps on the right. A black circle
+            marks the selection. Callbacks remain connected while the figure lives.
+
+        Notes
+        -----
+        Requires UMAP and an interactive Matplotlib backend.
+        Left-click a point with zoom/pan disabled. If points overlap within the
+        same concept, the closest point in screen pixels is selected.
+        """
+        importances, selected_ids = self._prepare_cluster_graph_importances(importance, concept_ids)
+        images = np.asarray(images)
+        coeffs_u = np.asarray(self.transform() if coeffs_u is None else coeffs_u)
+        if images.ndim != 4 or images.shape[-1] not in {1, 3, 4} or images.size == 0:
+            raise ValueError("images must have non-empty shape (M, H, W, C) with C in {1, 3, 4}.")
+        if (
+            coeffs_u.ndim != 4
+            or coeffs_u.shape[0] != len(images)
+            or coeffs_u.shape[-1] != self.number_of_concepts
+            or coeffs_u.size == 0
+        ):
+            raise ValueError("coeffs_u must have non-empty shape (M, H, W, number_of_concepts).")
+        if not np.isfinite(coeffs_u).all():
+            raise ValueError("coeffs_u must contain only finite values.")
+        sample_indices = (
+            np.arange(len(images)) if image_indices is None else np.asarray(image_indices)
+        )
+        if (
+            sample_indices.shape != (len(importances),)
+            or not np.issubdtype(sample_indices.dtype, np.integer)
+            or np.any(sample_indices < 0)
+            or np.any(sample_indices >= len(images))
+        ):
+            raise ValueError(
+                "image_indices must map each importance row to a valid integer image index."
+            )
+        if plt.get_backend().lower() in {"agg", "module://matplotlib_inline.backend_inline"}:
+            warnings.warn(
+                "An interactive Matplotlib backend is required for clicking points. "
+                "In notebooks, install ipympl and run %matplotlib widget.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+        # Left side : the strategic cluster graph
+        panel_rows = 1 + (len(selected_ids) + 1) // 2
+        fig = plt.figure(figsize=(16, max(8, 2.5 * panel_rows)), constrained_layout=True)
+        grid = fig.add_gridspec(panel_rows, 4)
+        cluster_ax = fig.add_subplot(grid[:, :2])
+        self._plot_strategic_cluster_graph(
+            importances,
+            selected_ids,
+            n_neighbors=n_neighbors,
+            min_dist=min_dist,
+            random_state=random_state,
+            ax=cluster_ax,
+            show_density=show_density,
+        )
+        # Right side : the selected image, concept importance, and heatmaps
+        image_ax = fig.add_subplot(grid[0, 2])
+        importance_ax = fig.add_subplot(grid[0, 3])
+        heatmap_axes = [
+            fig.add_subplot(grid[1 + i // 2, 2 + i % 2]) for i in range(len(selected_ids))
+        ]
+        dominant = selected_ids[np.argmax(importances[:, selected_ids], axis=1)]
+        rows_by_label = {
+            f"concept #{idx}": np.flatnonzero(dominant == idx) for idx in np.unique(dominant)
+        }
+        point_to_row = {
+            artist: rows_by_label[artist.get_label()]
+            for artist in cluster_ax.collections
+            if isinstance(artist, PathCollection) and artist.get_label() in rows_by_label
+        }
+        # Enable picking for the points in the cluster graph
+        for artist in point_to_row:
+            artist.set_picker(5)
+        marker = cluster_ax.scatter(
+            [],
+            [],
+            s=150,
+            facecolors="none",
+            edgecolors="black",
+            linewidths=1.5,
+            zorder=3,
+        )
+        colors = [self._get_concept_cmap(idx)(1.0) for idx in selected_ids]
+
+        def show_sample(row: int, coordinate: np.ndarray) -> None:
+            """Display the selected sample image and its associated concept importance and heatmaps."""
+            image_index = sample_indices[row]
+            image_ax.clear()
+            image_ax.imshow(images[image_index])
+            image_ax.set_title(f"Image #{image_index}")
+            image_ax.axis("off")
+            importance_ax.clear()
+            importance_ax.barh(
+                np.arange(len(selected_ids)),
+                importances[row, selected_ids],
+                color=colors,
+            )
+            importance_ax.set_yticks(
+                np.arange(len(selected_ids)),
+                labels=[f"#{idx}" for idx in selected_ids],
+            )
+            importance_ax.invert_yaxis()
+            importance_ax.axvline(0, color="grey", linewidth=0.5)
+            importance_ax.set_title("Concept Importance")
+            for idx, heatmap_ax in zip(selected_ids, heatmap_axes):
+                heatmap_ax.clear()
+                self.display_concept_heatmap(
+                    image=images[image_index],
+                    concept_heatmap=coeffs_u[image_index, :, :, idx],
+                    concept_idx=idx,
+                    ax=heatmap_ax,
+                    filter_percentile=filter_percentile,
+                    clip_percentile=clip_percentile,
+                )
+                heatmap_ax.set_title(f"Concept #{idx}")
+                heatmap_ax.axis("off")
+            marker.set_offsets(np.asarray(coordinate).reshape(1, 2))
+            fig.canvas.draw_idle()
+
+        def on_pick(event: PickEvent) -> None:
+            artist = event.artist
+            if not isinstance(artist, PathCollection) or artist not in point_to_row:
+                return
+            if not len(event.ind):
+                return
+            if event.mouseevent.button != MouseButton.LEFT or cluster_ax.get_navigate_mode():
+                return
+            coordinates = artist.get_offsets()[event.ind]
+            screen_coordinates = artist.get_offset_transform().transform(coordinates)
+            cursor = np.array([event.mouseevent.x, event.mouseevent.y])
+            nearest = np.argmin(np.sum((screen_coordinates - cursor) ** 2, axis=1))
+            row = point_to_row[artist][event.ind[nearest]]
+            show_sample(row, coordinates[nearest])
+
+        fig.canvas.mpl_connect("pick_event", on_pick)
+        first_artist = next(iter(point_to_row))
+        show_sample(point_to_row[first_artist][0], first_artist.get_offsets()[0])
+        return fig
 
     def display_concept_heatmap(
         self,
@@ -880,8 +1259,7 @@ class HolisticCraft(ABC):
         heatmap = _clip_percentile(heatmap, clip_percentile)
 
         # Display the heatmap overlay
-        cmap_idx = concept_idx % len(self.cmaps)
-        show_ax(heatmap, cmap=self.cmaps[::-1][cmap_idx], alpha=0.5, ax=ax)
+        show_ax(heatmap, cmap=self._get_concept_cmap(concept_idx), alpha=0.5, ax=ax)
 
     def display_images_per_concept(
         self,

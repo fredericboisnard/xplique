@@ -1,10 +1,12 @@
 """Regression tests for framework-agnostic HolisticCraft behavior."""
 
+import sys
 from contextlib import contextmanager
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pytest
+from matplotlib.backend_bases import MouseButton, MouseEvent, PickEvent
 from sklearn.exceptions import NotFittedError
 
 from xplique.concepts.craft import Factorization
@@ -271,6 +273,73 @@ def test_compute_explanation_accepts_structured_predictions_without_len():
         PartialExplainer(_Explainer),
     )
     assert explanation.shape == (1, 2, 2)
+
+
+def _cluster_importance():
+    importance = np.zeros((8, 2), dtype=np.float32)
+    importance[:4, 0] = np.linspace(1.0, 2.0, 4)
+    importance[4:, 1] = np.linspace(1.0, 2.0, 4)
+    return importance
+
+
+def test_cluster_graph_validates_importance_and_concept_ids():
+    craft = _Craft([])
+    with pytest.raises(ValueError, match="at least three samples"):
+        craft.display_strategic_cluster_graph(np.ones((2, 2)))
+    with pytest.raises(ValueError, match="duplicate"):
+        craft.display_strategic_cluster_graph(_cluster_importance(), concept_ids=[0, 0])
+
+
+def test_cluster_graph_explains_how_to_install_missing_umap(monkeypatch):
+    monkeypatch.setitem(sys.modules, "umap", None)
+    with pytest.raises(ModuleNotFoundError, match=r"xplique\[umap\]"):
+        _Craft([]).display_strategic_cluster_graph(_cluster_importance())
+
+
+def test_strategic_cluster_graph_colors_points_by_dominant_concept():
+    pytest.importorskip("umap")
+    craft = _Craft([])
+    figure = craft.display_strategic_cluster_graph(
+        _cluster_importance(), n_neighbors=3, show_density=True
+    )
+    try:
+        ax = figure.axes[0]
+        scatters = [c for c in ax.collections if c.get_label().startswith("concept")]
+        assert [c.get_label() for c in scatters] == ["concept #0", "concept #1"]
+        assert [len(c.get_offsets()) for c in scatters] == [4, 4]
+        assert np.allclose(scatters[1].get_facecolor()[0][:3], craft._get_concept_cmap(1)(1.0)[:3])
+    finally:
+        plt.close(figure)
+
+
+def test_interactive_cluster_graph_displays_the_picked_image():
+    pytest.importorskip("umap")
+    craft = _Craft([])
+    images = np.stack([np.full((4, 4, 3), i / 10, dtype=np.float32) for i in range(10)])
+    coeffs_u = np.ones((10, 2, 2, 2), dtype=np.float32)
+    image_indices = np.arange(8)[::-1] + 2
+    with pytest.warns(UserWarning, match="interactive"):
+        figure = craft.display_interactive_cluster_graph(
+            _cluster_importance(),
+            images,
+            coeffs_u,
+            image_indices=image_indices,
+            n_neighbors=3,
+        )
+    try:
+        cluster_ax, image_ax = figure.axes[0], figure.axes[1]
+        scatter = next(c for c in cluster_ax.collections if c.get_label() == "concept #1")
+        assert image_ax.get_title() == f"Image #{image_indices[0]}"
+
+        # Row 5 is the second point of concept #1.
+        x, y = cluster_ax.transData.transform(scatter.get_offsets()[1])
+        mouse = MouseEvent("button_press_event", figure.canvas, x, y, button=MouseButton.LEFT)
+        figure.canvas.callbacks.process(
+            "pick_event", PickEvent("pick_event", figure.canvas, mouse, scatter, ind=np.array([1]))
+        )
+        assert image_ax.get_title() == f"Image #{image_indices[5]}"
+    finally:
+        plt.close(figure)
 
 
 def test_display_validates_concept_order_and_handles_a_single_column():
