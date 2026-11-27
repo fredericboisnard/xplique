@@ -359,3 +359,19 @@ def test_display_validates_concept_order_and_handles_a_single_column():
     figure = craft.display_top_images_per_concept(images, topk=2, coeffs_u=coeffs_u, order=[0])
     assert len(figure.axes) == 2
     plt.close(figure)
+
+
+def test_concept_labels_are_shown_in_image_grids():
+    craft = _Craft([])
+    craft.labels[1] = "head"
+    images = np.ones((2, 4, 4, 3), dtype=np.float32)
+    coeffs_u = np.ones((2, 2, 2, 2), dtype=np.float32)
+    for display in [craft.display_images_per_concept, craft.display_top_images_per_concept]:
+        figure = display(images, coeffs_u=coeffs_u, order=[1, 0])
+        try:
+            assert [ax.get_title() for ax in figure.axes[:2]] == [
+                "concept #1 head", "concept #0",
+            ]
+        finally:
+            plt.close(figure)
+

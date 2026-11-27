@@ -167,6 +167,9 @@ class HolisticCraft(ABC):
         Device for tensor operations
     cmaps
         List of colormaps for visualization
+    labels
+        Dictionary mapping concept IDs to optional descriptive strings.
+        Cleared when fitting new concepts.
     """
 
     def __init__(
@@ -181,6 +184,7 @@ class HolisticCraft(ABC):
         self.batch_size = latent_extractor.batch_size
         self.factorization = None
         self.device = device
+        self.labels: dict[int, str] = {}
 
         # Use provided factorizer or create default NMF factorizer
         if factorizer is None:
@@ -364,6 +368,7 @@ class HolisticCraft(ABC):
             crops_u=None,
             coeffs_u=coeffs_u,
         )
+        self.labels.clear()
 
     def transform(self, inputs=None, resize=None) -> np.ndarray:
         """Transform inputs to concept coefficients.
@@ -846,6 +851,11 @@ class HolisticCraft(ABC):
         """Return the colormap associated with a concept in all visualizations."""
         return self.cmaps[::-1][concept_idx % len(self.cmaps)]
 
+    def _get_concept_label(self, concept_idx: int) -> str:
+        """Format a concept ID with its optional descriptive label."""
+        label = self.labels.get(concept_idx, "")
+        return f"#{concept_idx} {label}" if label else f"#{concept_idx}"
+
     def _prepare_cluster_graph_importances(
         self,
         importance: np.ndarray,
@@ -1011,7 +1021,7 @@ class HolisticCraft(ABC):
                 coordinates[mask, 0],
                 coordinates[mask, 1],
                 color=color,
-                label=f"concept #{concept_idx}",
+                label=f"concept {self._get_concept_label(concept_idx)}",
                 zorder=2,
             )
         ax.set_title("Strategic cluster graph")
@@ -1135,7 +1145,8 @@ class HolisticCraft(ABC):
         ]
         dominant = selected_ids[np.argmax(importances[:, selected_ids], axis=1)]
         rows_by_label = {
-            f"concept #{idx}": np.flatnonzero(dominant == idx) for idx in np.unique(dominant)
+            f"concept {self._get_concept_label(idx)}": np.flatnonzero(dominant == idx)
+            for idx in np.unique(dominant)
         }
         point_to_row = {
             artist: rows_by_label[artist.get_label()]
@@ -1171,7 +1182,7 @@ class HolisticCraft(ABC):
             )
             importance_ax.set_yticks(
                 np.arange(len(selected_ids)),
-                labels=[f"#{idx}" for idx in selected_ids],
+                labels=[self._get_concept_label(idx) for idx in selected_ids],
             )
             importance_ax.invert_yaxis()
             importance_ax.axvline(0, color="grey", linewidth=0.5)
@@ -1186,7 +1197,7 @@ class HolisticCraft(ABC):
                     filter_percentile=filter_percentile,
                     clip_percentile=clip_percentile,
                 )
-                heatmap_ax.set_title(f"Concept #{idx}")
+                heatmap_ax.set_title(f"Concept {self._get_concept_label(idx)}")
                 heatmap_ax.axis("off")
             marker.set_offsets(np.asarray(coordinate).reshape(1, 2))
             fig.canvas.draw_idle()
@@ -1312,7 +1323,7 @@ class HolisticCraft(ABC):
         axs = np.asarray(axs).reshape(nb_rows, nb_cols)
 
         for i, c_i in enumerate(concepts_id):
-            axs[0, i].set_title(f"concept #{c_i}", fontsize=10)
+            axs[0, i].set_title(f"concept {self._get_concept_label(c_i)}", fontsize=10)
 
         # Display a heatmap per concept, per image
         for i, c_i in enumerate(concepts_id):
@@ -1398,7 +1409,7 @@ class HolisticCraft(ABC):
         axs = np.asarray(axs).reshape(nb_rows, nb_cols)
 
         for i, c_i in enumerate(concepts_id):
-            axs[0, i].set_title(f"concept #{c_i}", fontsize=10)
+            axs[0, i].set_title(f"concept {self._get_concept_label(c_i)}", fontsize=10)
 
         # Get top image indices for all concepts at once: (n_concepts, topk)
         topk_images_ids = self.get_topk_images_per_concept(coeffs_u, topk)

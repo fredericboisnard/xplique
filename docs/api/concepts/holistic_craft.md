@@ -137,6 +137,24 @@ importances_sobol = craft.estimate_importance(
 
 ```
 
+### Naming Concepts
+
+Assign descriptive labels after fitting or loading a fit:
+
+```python
+craft.labels[2] = "head"
+craft.labels[5] = "neck"
+```
+
+Concept titles and graph legends append the label to the original ID, for example
+`concept #2 head`. Interactive importance bars also display the labels. Unnamed
+concepts keep their existing display names; IDs, colors and importance values do
+not change. Redraw a figure after editing labels to update its text.
+
+Labels are a manual display aid: they are not saved by `save()`, and calling `fit()`
+again clears them because the new concepts may differ. Use `del craft.labels[2]`
+to remove a label.
+
 ### Using Different Attribution Methods to Compute the Concept Importances
 
 Holistic CRAFT supports various attribution methods for concept importance estimation:
